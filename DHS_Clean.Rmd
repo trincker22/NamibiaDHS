@@ -1,0 +1,868 @@
+---
+title: "DHS_Clean"
+output: html_document
+date: "2025-11-28"
+---
+
+```{r}
+library(tidyverse)
+library(haven)
+library(here)
+library(fs)
+library(fixest)
+library(forcats)
+
+```
+
+Individual recode (IR) files are surveys given to all women aged 15-49 in a household. The case id is a unique identifier of the woman, where the first 3 digits are the sampling unit, then a space, then the household index, then the individual index within the household. In IR, observations are at the woman level. 
+
+In the birth recode (BR) files, the observation is child-level, and each child is matched to the woman using the caseid. Using left join, this either produces a long table where each observation in child-level but linked to a woman (where we only consider women who have had children), or a wide table where we add extra columns with birth order suffixes to track the children; we will do the former. 
+
+
+To dos: 
+make weath index using the PCA DHS spreadsheets 
+
+
+```{r}
+
+load_namibia_ir <- function(path) {
+  read_dta(path) %>%
+    haven::zap_labels() %>%
+    mutate(
+      caseid = paste0(caseid, "_", v000),
+      survey_code = v000,
+      survey_year = as.numeric(v007),
+      cluster = v001,
+      household = v002,
+      woman_line = v003,
+      weight = as.numeric(v005) / 1e6,
+      age = v012,
+      age5 = v013,
+      region = dplyr::coalesce(v024, v101),
+
+      urban_rural = factor(case_when(
+        v025 == 1 ~ "Urban",
+        v025 == 2 ~ "Rural",
+        v025 == 9 ~ "Missing"
+      )),
+      
+     # years_of_schooling = if_else(v117 == 99, "missing", v117), 
+      has_electricity = v119, # need to add factor 
+      floor_material = factor(case_when( 
+      v127 == 10 ~ "natural",                 # NATURAL
+      v127 == 11 ~ "earth, sand",             # Earth, sand
+      v127 == 12 ~ "dung",                    # Dung
+      v127 == 20 ~ "rudimentary",             # RUDIMENTARY
+      v127 == 21 ~ "wood planks",             # Wood planks
+      v127 == 22 ~ "palm, bamboo",            # Palm, bamboo
+      v127 == 30 ~ "finished",                # FINISHED
+      v127 == 31 ~ "parquet, polished wood",  # Parquet, polished wd
+      v127 == 32 ~ "vinyl, asphalt strips",   # Vinyl, asphalt strips
+      v127 == 33 ~ "ceramic tiles",           # Ceramic tiles
+      v127 == 34 ~ "cement",                  # Cement
+      v127 == 35 ~ "carpet",                  # Carpet
+      v127 %in% c(40, 41) ~ "other",          # Other
+      v127 == 99 ~ "missing"                  # Missing value
+      )),
+      ed_attainment = factor(case_when(
+        v149 == 0 ~ "No education",
+        v149 == 1 ~ "Incomplete primary",
+        v149 == 2 ~ "Complete primary",
+        v149 == 3 ~ "Incomplete secondary",
+        v149 == 4 ~ "Complete secondary",
+        v149 == 5 ~ "Higher",
+        v149 == 9 ~ "Missing"
+      )),
+
+      sex_of_hh = factor(case_when(
+        v151 == 1 ~ "Male",
+        v151 == 2 ~ "Female",
+        v151 == 9 ~ "Missing"
+      )),
+     
+      ceb_total = v201,
+      ceb_sons_home = v202,
+      ceb_daughters_home = v203,
+      ceb_sons_elsewhere = v204,
+      ceb_daughters_elsewhere = v205,
+      ceb_sons_dead = v206,
+      ceb_daughters_dead = v207,
+      ceb_alive = ceb_total - ceb_sons_dead - ceb_daughters_dead, 
+      births_last_5y = v208,
+      births_last_1y = v209,
+      births_in_interview_month = v210,
+
+      first_birth_cmc = v211,
+      age_first_birth = v212,
+
+      preg_current = v213,
+      preg_current_months = v214,
+      time_since_last_menses_raw = v215,
+
+      menses_last_6_weeks = v216,
+
+      knowledge_ovulation_timing = factor(case_when(
+        v217 == 1 ~ "During period",
+        v217 == 2 ~ "After period",
+        v217 == 3 ~ "Middle of cycle",
+        v217 == 4 ~ "Before period",
+        v217 == 5 ~ "Any time",
+        v217 == 6 ~ "Other",
+        v217 == 8 ~ "Don't know",
+        v217 == 9 ~ "Missing"
+      )),
+
+      children_living = v218,
+      children_living_plus_preg = v219,
+      children_living_plus_preg_6plus = v220,
+
+      marriage_to_first_birth_int = v221,
+      last_birth_to_interview_int = v222,
+
+      preg_current_date_completeness = factor(case_when(
+        v223 == 1 ~ "Month and year",
+        v223 == 2 ~ "Month and age - y imputed",
+        v223 == 3 ~ "Year and age - m imputed",
+        v223 == 4 ~ "Year and age - y ignored",
+        v223 == 5 ~ "Year - age, m imputed",
+        v223 == 6 ~ "Age - year, m imputed",
+        v223 == 7 ~ "Month - age, y imputed",
+        v223 == 8 ~ "None - all imputed",
+        v223 == 9 ~ "Inconsistent"
+      )),
+
+      birth_history_entries = v224,
+
+      preg_current_wanted = factor(case_when(
+        v225 == 1 ~ "Then",
+        v225 == 2 ~ "Later",
+        v225 == 3 ~ "Not at all",
+        v225 == 9 ~ "Missing")), 
+     
+     wanted_last_child = factor(case_when(
+      v367 == 1 ~ "Wanted then",
+      v367 == 2 ~ "Wanted later",
+      v367 == 3 ~ "Wanted no more",
+      v367 == 9 ~ "Missing")),
+     
+     last_child_unwanted = case_when(
+      v367 == 1 ~ 0,        # wanted
+      v367 %in% c(2,3) ~ 1, # unwanted or mistimed
+      v367 == 9 ~ NA_real_  # missing
+    ),
+     
+     
+     ideal_family_size = v613
+    ) %>%
+    select(
+      caseid, 
+      survey_code,
+      survey_year,
+      cluster,
+      household,
+      woman_line,
+      weight,
+      age,
+      age5,
+      region,
+      urban_rural,
+      has_electricity, 
+      floor_material,
+      ed_attainment, 
+      sex_of_hh,
+      ceb_total,
+      ceb_sons_home,
+      ceb_daughters_home,
+      ceb_sons_elsewhere,
+      ceb_daughters_elsewhere,
+      ceb_sons_dead,
+      ceb_daughters_dead,
+      ceb_alive,
+      births_last_5y,
+      births_last_1y,
+      births_in_interview_month,
+      first_birth_cmc,
+      age_first_birth,
+      preg_current,
+      preg_current_months,
+      time_since_last_menses_raw,
+      menses_last_6_weeks,
+      knowledge_ovulation_timing,
+      children_living,
+      children_living_plus_preg,
+      children_living_plus_preg_6plus,
+      marriage_to_first_birth_int,
+      last_birth_to_interview_int,
+      preg_current_date_completeness,
+      birth_history_entries,
+      preg_current_wanted, 
+      ideal_family_size, 
+      wanted_last_child, 
+      last_child_unwanted
+    )
+}
+
+
+
+women_1992   <- load_namibia_ir("Data/NM_1992/NMIR21DT/NMIR21FL.DTA")
+women_2000   <- load_namibia_ir("Data/NM_2000/NMIR41DT/NMIR41FL.DTA")
+women_2006_07 <- load_namibia_ir("Data/NM_2006-07/NMIR51DT/NMIR51FL.DTA")
+women_2013   <- load_namibia_ir("Data/NM_2013/NMIR61DT/NMIR61FL.DTA")
+
+
+women_all <- bind_rows( 
+  women_1992, 
+  women_2000, 
+  women_2006_07, 
+  women_2013)
+
+#hold all variables in original names 
+# test <- read_dta( "Data/NM_1992/NMIR21DT/NMIR21FL.DTA")
+# testBR <- read_dta("/Users/theresarincker/Documents/GitHub/NamibiaDHS/Data/NM_1992/NMBR21DT/NMBR21FL.dta")
+
+
+
+```
+
+
+```{r}
+
+load_namibia_br <- function(path) { 
+  read_dta(path) %>%
+    haven::zap_labels() %>%
+    mutate(
+      caseid = paste0(caseid, "_", v000),
+      c_survey_code = v000,
+      c_birth_order = bord,
+
+      c_is_twin = factor(case_when(
+        b0 == 0 ~ "Single birth",
+        b0 == 1 ~ "1st of multiple",
+        b0 == 2 ~ "2nd of multiple",
+        b0 == 3 ~ "3rd of multiple",
+        b0 == 4 ~ "4th of multiple",
+        b0 == 5 ~ "5th of multiple"
+      )),
+
+      c_birth_month = b1,
+      c_birth_year = b2,
+      c_cmc_birth_date = b3,
+
+      c_gender = factor(case_when(
+        b4 == 1 ~ "Male",
+        b4 == 2 ~ "Female"
+      )),
+
+      c_alive = b5,
+
+      c_child_lives_with = factor(case_when(
+        b9 == 0 ~ "Respondent",
+        b9 == 1 ~ "Father",
+        b9 == 2 ~ "Other relative",
+        b9 == 3 ~ "Someone else",
+        b9 == 4 ~ "Lives elsewhere",
+        b9 == 9 ~ "Missing"
+      )),
+
+      c_complete_info = factor(case_when(
+        b10 == 1 ~ "Month and year",
+        b10 == 2 ~ "Month and age - y imputed",
+        b10 == 3 ~ "Year and age - m imputed",
+        b10 == 4 ~ "Year and age - y ignored",
+        b10 == 5 ~ "Year - age, m imputed",
+        b10 == 6 ~ "Age - year, m imputed",
+        b10 == 7 ~ "Month - age, y imputed",
+        b10 == 8 ~ "None - all imputed",
+        b10 == 9 ~ "Inconsistent"
+      )),
+
+      c_preceding_birth_interval = b11,
+      c_suceeding_birth_interval = b12,
+      c_birth_history_index = midx,
+      c_birth_weight = m19
+    ) %>%  
+    select( 
+      caseid,
+      c_survey_code,
+      c_birth_order, 
+      c_is_twin, 
+      c_birth_year, 
+      c_cmc_birth_date, 
+      c_gender, 
+      c_alive, 
+      c_child_lives_with, 
+      c_complete_info, 
+      c_preceding_birth_interval, 
+      c_suceeding_birth_interval, 
+      c_birth_history_index, 
+      c_birth_weight
+    )
+}
+
+
+br_1992 <- load_namibia_br("Data/NM_1992/NMBR21DT/NMBR21FL.dta")
+br_2000 <- load_namibia_br("Data/NM_2000/NMBR41DT/NMBR41FL.dta")
+br_2006_07 <- load_namibia_br("Data/NM_2006-07/NMBR51DT/NMBR51FL.DTA")
+br_2013 <- load_namibia_br("Data/NM_2013/NMBR61DT/NMBR61FL.DTA")
+
+
+
+wb_1992 <- left_join(women_1992, br_1992, join_by(caseid)) %>%
+  mutate(survey_wave = 1992L)
+wb_2000 <- left_join(women_2000, br_2000, join_by(caseid)) %>%  
+  mutate(survery_wave = 2000L)
+wb_2006_07 <- left_join(women_2006_07, br_2006_07, join_by(caseid)) %>%  
+  mutate(survey_wave = 2006L)
+wb_2013 <- left_join(women_2013, br_2013, join_by(caseid)) %>%  
+  mutate(survey_wave = 2013L)
+
+wb_all <- bind_rows(wb_1992, wb_2000, wb_2006_07, wb_2013)
+
+
+
+
+```
+
+Data Visualization
+
+```{r}
+
+# age dist (clustered around mod 5 ages)
+ggplot(women_all, aes(x = age)) + 
+  geom_histogram(binwidth = 1) + 
+  facet_wrap(~survey_code) + 
+  theme_minimal()
+
+ggplot(women_all, aes(x = age)) + 
+  geom_histogram(binwidth = 3) + 
+  facet_wrap(~survey_code) + 
+  theme_minimal()
+
+women_all2 <- women_all %>%
+  mutate(
+    extra_children = ceb_total - ideal_family_size,
+    ed_attainment = fct_relevel(
+      ed_attainment,
+      "No education",
+      "Incomplete primary",
+      "Complete primary",
+      "Incomplete secondary",
+      "Complete secondary",
+      "Higher"
+    ),
+    floor_material = fct_relevel(
+      floor_material,
+      "natural",
+      "dung",
+      "earth, sand"
+    ),
+    urban_rural = fct_relevel(urban_rural, "Rural", "Urban")
+  )
+
+women_all2 %>%
+  filter(!is.na(ceb_total), !is.na(survey_code), age >40) %>%
+  ggplot(aes(x = ceb_total, weight = weight)) +
+  geom_histogram(binwidth = 1, boundary = -0.5) +
+  facet_wrap(~ survey_code) +
+  scale_x_continuous(
+    breaks = seq(
+      floor(min(women_all2$ceb_total, na.rm = TRUE)),
+      ceiling(max(women_all2$ceb_total, na.rm = TRUE)),
+      by = 1
+    )
+  ) +
+  labs(
+    x = "Children ever born (CEB)",
+    y = "Weighted count",
+    title = "Completed fertility by survey wave"
+  ) +
+  theme_minimal()
+
+women_all2 %>%
+  filter(!is.na(ideal_family_size), !is.na(ceb_total), ideal_family_size < 20) %>%
+  ggplot(aes(x = ideal_family_size, y = ceb_total)) +
+  geom_jitter(width = 0.15, height = 0.15, alpha = 0.3, aes(weight = weight)) +
+  geom_smooth(method = lm, se = TRUE, color = "blue") +
+  scale_x_continuous(
+    breaks = seq(
+      floor(min(women_all2$ideal_family_size, na.rm = TRUE)),
+      ceiling(max(women_all2$ideal_family_size, na.rm = TRUE)),
+      by = 1
+    )
+  ) +
+  scale_y_continuous(
+    breaks = seq(
+      floor(min(women_all2$ceb_total, na.rm = TRUE)),
+      ceiling(max(women_all2$ceb_total, na.rm = TRUE)),
+      by = 1
+    )
+  ) +
+  labs(
+    x = "Ideal family size",
+    y = "Children ever born (CEB)",
+    title = "Ideal vs actual fertility"
+  ) +
+  theme_minimal()
+
+women_all2 %>%
+  filter(!is.na(ed_attainment), !is.na(survey_code)) %>%
+  group_by(survey_code, ed_attainment) %>%
+  summarise(
+    w = sum(weight, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(survey_code) %>%
+  mutate(share = w / sum(w)) %>%
+  ungroup() %>%
+  ggplot(aes(x = survey_code, y = share, fill = ed_attainment)) +
+  geom_col(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(
+    x = "Survey wave",
+    y = "Share of women",
+    fill = "Education",
+    title = "Educational attainment by survey wave"
+  ) +
+  theme_minimal()
+
+women_all2 %>%
+  filter(!is.na(floor_material), !is.na(urban_rural)) %>%
+  group_by(urban_rural, floor_material) %>%
+  summarise(
+    w = sum(weight, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(urban_rural) %>%
+  mutate(share = w / sum(w)) %>%
+  ungroup() %>%
+  ggplot(aes(x = urban_rural, y = share, fill = floor_material)) +
+  geom_col(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(
+    x = "Place of residence",
+    y = "Share of women",
+    fill = "Floor material",
+    title = "Housing quality by urban–rural status"
+  ) +
+  theme_minimal()
+
+women_all2 %>%
+  filter(!is.na(ed_attainment), !is.na(urban_rural), !is.na(has_electricity)) %>%
+  group_by(ed_attainment, urban_rural) %>%
+  summarise(
+    share_elec = sum(weight * (has_electricity == 1 | has_electricity == "Yes"), na.rm = TRUE) /
+      sum(weight[!is.na(has_electricity)], na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  ggplot(aes(x = ed_attainment, y = share_elec, fill = urban_rural)) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(
+    x = "Education attainment",
+    y = "Share with electricity",
+    fill = "Residence",
+    title = "Access to electricity by education and urban–rural"
+  ) +
+  theme_minimal() +
+  theme(axis.text.x = element_text(angle = 30, hjust = 1))
+
+women_all2 %>%
+  filter(!is.na(sex_of_hh)) %>%
+  group_by(survey_code, sex_of_hh) %>%
+  summarise(
+    w = sum(weight, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  group_by(survey_code) %>%
+  mutate(share = w / sum(w)) %>%
+  ungroup() %>%
+  ggplot(aes(x = survey_code, y = share, fill = sex_of_hh)) +
+  geom_col(position = "fill") +
+  scale_y_continuous(labels = scales::percent_format(accuracy = 1)) +
+  labs(
+    x = "Survey wave",
+    y = "Share of households",
+    fill = "HH head sex",
+    title = "Female- vs male-headed households over time"
+  ) +
+  theme_minimal()
+
+
+
+```
+
+
+```{r}
+
+wb_mom <- wb_all %>%
+  group_by(caseid) %>%
+  mutate(
+    n_births = n()
+  ) %>%
+  ungroup() %>%
+  filter(n_births >= 2) %>% # check successful: n_births matches ceb_total
+  group_by(caseid) %>%
+  arrange(c_birth_order, .by_group = TRUE) %>%
+  summarise(
+    survey_code = first(survey_code),
+    survey_year = first(survey_year),
+    cluster = first(cluster),
+    household = first(household),
+    woman_line = first(woman_line),
+    weight = first(weight),
+    age = first(age),
+    region = first(region),
+    urban_rural = first(urban_rural),
+    has_electricity = first(has_electricity),
+    floor_material = first(floor_material),
+    ed_attainment = first(ed_attainment),
+    ceb_total = first(ceb_total),
+    gender1 = first(c_gender),
+    gender2 = nth(c_gender, 2),
+    same_sex_12 = as.integer(gender1 == gender2),
+    n_births = first(n_births),
+    ideal_family_size = first(ideal_family_size),
+    .groups = "drop"
+  ) %>%
+  filter(
+    !is.na(same_sex_12),
+    age >= 40,
+  ) %>%
+  mutate(
+    more_than_two = as.integer(ceb_total >= 3)
+  )
+
+feols(
+  more_than_two ~ same_sex_12 + i(survey_code) + i(region) + i(urban_rural) + ideal_family_size,
+  weights = ~weight,
+  data = wb_mom
+)
+
+iv_model <- feols(
+  has_electricity ~ 1 | more_than_two ~ same_sex_12 + i(survey_code) + i(region) + i(urban_rural),
+  weights = ~weight,
+  data = wb_mom
+)
+
+
+ggplot(wb_mom, aes(x = same_sex_12, y = more_than_two)) +
+  geom_jitter(width = 0.1, height = 0.05, alpha = 0.2) +
+  geom_smooth(method = "lm", color = "red") +
+  labs(
+    x = "Same-sex first two children (instrument)",
+    y = "Has 3+ children",
+    title = "Reduced form: Same-sex instrument vs. fertility"
+  )
+
+
+wb_mom$fit_more_than_two <- fitted(fs_model)
+
+ggplot(wb_mom, aes(x = fit_more_than_two, y = has_electricity)) +
+  geom_point(alpha = 0.1) +
+  geom_smooth(method = "lm", color = "blue") +
+  labs(
+    x = "Predicted probability of having 3+ children",
+    y = "Household has electricity",
+    title = "TSLS second-stage relationship"
+  )
+
+
+
+```
+
+
+```{r}
+
+
+wb_twins <- wb_all %>%
+  group_by(caseid) %>%
+  arrange(c_birth_order, .by_group = TRUE) %>%
+  summarise(
+    survey_code = first(survey_code),
+    age = first(age),
+    weight = first(weight),
+    region = first(region),
+    urban_rural = first(urban_rural),
+    ceb_total = first(ceb_total),
+    n_births = n(),
+    ideal_family_size = first(ideal_family_size),
+    first_birth_twin = as.integer(first(c_is_twin) != "Single birth"),
+    .groups = "drop"
+  ) %>%
+  filter(age >= 40)
+
+wb_twins <- wb_twins %>%
+  mutate(more_than_two = as.integer(ceb_total >= 3))
+
+fs_twins <- feols(
+  more_than_two ~ first_birth_twin + i(survey_code) + i(region) + i(urban_rural) + ideal_family_size,
+  weights = ~weight,
+  data = wb_twins
+)
+
+summary(fs_twins)
+
+ggplot(wb_twins, aes(x = first_birth_twin, y = more_than_two)) +
+  geom_jitter(width = 0.1, height = 0.05, alpha = 0.2) +
+  geom_smooth(method = "lm", color = "purple") +
+  labs(
+    x = "Twin at first birth",
+    y = "Has 3+ children",
+    title = "Twin instrument reduced form"
+  )
+
+
+```
+
+working on now 
+
+```{r}
+moms <- wb_all %>%
+  group_by(caseid) %>%
+  arrange(c_birth_order, .by_group = TRUE) %>%
+  summarise(
+    survey_code        = first(survey_code),
+    survey_year        = first(survey_year),
+    cluster            = first(cluster),
+    household          = first(household),
+    woman_line         = first(woman_line),
+    weight             = first(weight),
+    age                = first(age),
+    age_first_birth    = first(age_first_birth),
+    region             = first(region),
+    urban_rural        = first(urban_rural),
+    ed_attainment      = first(ed_attainment),
+    has_electricity    = first(has_electricity),
+    floor_material     = first(floor_material),
+    last_child_unwanted = first(last_child_unwanted),
+    ideal_family_size  = first(ideal_family_size),
+    ceb_total          = first(ceb_total),
+    ceb_alive          = first(ceb_alive),
+    ceb_daughters_dead = first(ceb_daughters_dead),
+    ceb_sons_dead      = first(ceb_sons_dead),
+    g1                 = first(c_gender),
+    g2                 = nth(c_gender, 2),
+    g3                 = nth(c_gender, 3),
+    g4                 = nth(c_gender, 4),
+    first_birth_twin   = as.integer(first(c_is_twin) != "Single birth"),
+    .groups = "drop"
+  ) %>%
+  ungroup() %>%
+  mutate(
+    same_sex_12 = as.integer(
+      !is.na(g1) & !is.na(g2) &
+      g1 == g2
+    ),
+    same_sex_123 = as.integer(
+      !is.na(g1) & !is.na(g2) & !is.na(g3) &
+      g1 == g2 & g2 == g3
+    ),
+    same_sex_1234 = as.integer(
+      !is.na(g1) & !is.na(g2) & !is.na(g3) & !is.na(g4) &
+      g1 == g2 & g2 == g3 & g3 == g4
+    ),
+    more_than_two   = as.integer(ceb_total >= 3),
+    more_than_three = as.integer(ceb_total >= 4),
+    more_than_four  = as.integer(ceb_total >= 5), 
+    age_over_40 = (age - 40),
+    ideal_family_size = pmin(15, ideal_family_size),
+    extra_children = ceb_total - ideal_family_size,
+    extra_children_pmax_alive = pmax(0, (ceb_total- ceb_alive) - ideal_family_size ), 
+    extra_children_pmax_all = pmax(0, ideal_family_size - ceb_total)
+  ) %>% 
+  filter(survey_code == "NM4")
+
+
+fs_twin <- feols(
+  more_than_two ~ first_birth_twin + 
+  age + I(age^2) +
+  #  ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 2 & moms$age >= 40 & !is.na(moms$first_birth_twin)
+)
+fs_twin
+fs_2 <- feols(
+  more_than_two ~ same_sex_12 +
+    age + I(age^2) +
+  #  ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 2 & moms$age >= 40 & !is.na(moms$same_sex_12)
+)
+fs_2
+
+fs_2 <- feols(
+  extra_children_pmax_alive ~ same_sex_12 +
+    age + I(age^2) +
+  #  ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 2 & moms$age >= 40 & !is.na(moms$same_sex_12)
+)
+fs_2 
+fs_2 <- feols(
+  extra_children_pmax_all ~ same_sex_12 +
+    age + I(age^2) +
+  #  ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 2 & moms$age >= 40 & !is.na(moms$same_sex_12)
+)
+fs_2
+fs_2 <- feols(
+  extra_children ~ same_sex_12 +
+    age_over_40 + I(age_over_40^2) +
+  #  ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 2 & moms$age >= 40 & !is.na(moms$same_sex_12)
+)
+fs_2
+
+fs_3 <- feols(
+  more_than_three ~ same_sex_123 +
+    age + I(age^2) +
+ #   ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 3 & moms$age >= 40 & !is.na(moms$same_sex_123)
+)
+fs_3
+
+fs_3 <- feols(
+  extra_children_pmax_alive ~ same_sex_123 +
+    age + I(age^2) +
+ #   ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 3 & moms$age >= 40 & !is.na(moms$same_sex_123)
+)
+fs_3 
+fs_3 <- feols(
+  extra_children_pmax_all ~ same_sex_123 +
+    age + I(age^2) +
+   # ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 3 & moms$age >= 40 & !is.na(moms$same_sex_123)
+)
+fs_3
+fs_3 <- feols(
+  extra_children ~ same_sex_123 +
+    age_over_40 + I(age_over_40^2) +
+  #  ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 3 & moms$age >= 40 & !is.na(moms$same_sex_123)
+)
+fs_3
+
+fs_4 <- feols(
+  more_than_four ~ same_sex_1234 +
+    age + I(age^2) +
+  #  ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 4 & moms$age >= 40 & !is.na(moms$same_sex_1234)
+)
+fs_4
+
+fs_4 <- feols(
+  extra_children_pmax_alive ~ same_sex_1234 +
+    age + I(age^2) +
+  #  ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 4 & moms$age >= 40 & !is.na(moms$same_sex_1234)
+)
+fs_4 
+fs_4 <- feols(
+  extra_children_pmax_all ~ same_sex_1234 +
+    age + I(age^2) +
+   # ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 4 & moms$age >= 40 & !is.na(moms$same_sex_1234)
+)
+fs_4
+fs_4 <- feols(
+  extra_children ~ same_sex_1234 +
+    age_over_40 + I(age_over_40^2) +
+   # ideal_family_size +
+    i(ed_attainment) +
+    i(survey_code) +
+    i(region) +
+    i(urban_rural),
+  weights = ~weight,
+  cluster = ~cluster,
+  data = moms,
+  subset = moms$ceb_total >= 4 & moms$age >= 40 & !is.na(moms$same_sex_1234)
+)
+fs_4
+
+
+```
+
+
+
