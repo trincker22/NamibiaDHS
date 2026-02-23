@@ -1,0 +1,888 @@
+---
+title: "Section1"
+author: "Theresa Rincker"
+date: "2026-02-02"
+output: html_document
+---
+
+```{r}
+# Namibia DHS 1992: parsimonious build + core figures + regressions
+# Goal: (i) show mechanical disruption (mortality exposure, male absence) and
+#       (ii) show NE prof/clerical signature consistent with exile/political channel
+
+library(tidyverse)
+library(haven)
+library(fixest)
+library(here)
+library(scales)
+library(zoo)
+library(stringr)
+
+# ----------------------------
+# Paths + output folders
+# ----------------------------
+path_ir_92 <- here("Data", "NM_1992", "NMIR21DT", "NMIR21FL.DTA")
+path_pr_92 <- here("Data", "NM_1992", "NMPR21DT", "NMPR21FL.DTA")
+path_wi_92 <- here("Data", "NM_1992", "NMWI21DT", "NMWI21FL.DTA")
+
+fig_dir <- here("Figures_1992_core")
+tab_dir <- here("Tables")
+if (!dir.exists(fig_dir)) dir.create(fig_dir, recursive = TRUE)
+if (!dir.exists(tab_dir)) dir.create(tab_dir, recursive = TRUE)
+
+# ----------------------------
+# Minimal helpers
+# ----------------------------
+num_clean <- function(x, na_codes = c(8, 9, 98, 99, 998, 999, 9998, 9999)) {
+  v <- haven::zap_labels(x)
+  v <- haven::zap_missing(v)
+  v <- suppressWarnings(as.numeric(v))
+  v[v %in% na_codes] <- NA_real_
+  v
+}
+
+fac_clean <- function(x, levels = "default") {
+  haven::as_factor(x, levels = levels)
+}
+
+std_chr <- function(x) {
+  stringr::str_squish(stringr::str_to_lower(as.character(x)))
+}
+
+wmean <- function(x, w) {
+  ok <- !is.na(x) & !is.na(w)
+  if (!any(ok)) return(NA_real_)
+  sum(w[ok] * x[ok]) / sum(w[ok])
+}
+
+wsd <- function(x, w) {
+  ok <- !is.na(x) & !is.na(w)
+  if (sum(ok) < 2) return(NA_real_)
+  mu <- sum(w[ok] * x[ok]) / sum(w[ok])
+  v <- sum(w[ok] * (x[ok] - mu)^2) / sum(w[ok])
+  sqrt(v)
+}
+
+wz <- function(x, w) {
+  mu <- wmean(x, w)
+  s <- wsd(x, w)
+  if (is.na(mu) || is.na(s) || s == 0) return(rep(NA_real_, length(x)))
+  (x - mu) / s
+}
+
+# ----------------------------
+# 1) Read raw files 
+# ----------------------------
+ir_raw <- read_dta(path_ir_92)
+pr_raw <- read_dta(path_pr_92)
+wi_raw <- read_dta(path_wi_92)
+
+# ============================================================
+# CODEBOOK CHECKS: verify every IR variable (tedious!)
+# ============================================================
+
+
+check_exists <- function(df, v) {
+  if (!v %in% names(df)) stop(paste0("MISSING VARIABLE IN DATA: ", v))
+  TRUE
+}
+
+check_label_contains <- function(df, v, pattern) {
+  lab <- attr(df[[v]], "label")
+  lab_chr <- ifelse(is.null(lab), "", as.character(lab))
+  if (!str_detect(tolower(lab_chr), tolower(pattern))) {
+    warning(paste0("Label check failed for ", v, ". Found label: '", lab_chr, "'; expected to contain: '", pattern, "'."))
+  }
+  TRUE
+}
+
+check_missing_codes <- function(x_raw, missing_codes_expected) {
+  x_num <- suppressWarnings(as.numeric(haven::zap_labels(haven::zap_missing(x_raw))))
+  present <- sort(unique(x_num[!is.na(x_num)]))
+  hits <- missing_codes_expected[missing_codes_expected %in% present]
+  if (length(hits) == 0) {
+    warning(paste0("Missing-code check: none of expected codes {",
+                   paste(missing_codes_expected, collapse = ","),
+                   "} appear in raw values (this can be OK if nobody has those codes)."))
+  }
+  TRUE
+}
+
+check_range <- function(x_clean, lo = -Inf, hi = Inf, name = "var") {
+  if (all(is.na(x_clean))) {
+    warning(paste0("Range check: ", name, " is all NA after cleaning."))
+    return(TRUE)
+  }
+  if (any(x_clean < lo, na.rm = TRUE) || any(x_clean > hi, na.rm = TRUE)) {
+    warning(paste0("Range check: ", name, " has values outside [", lo, ", ", hi, "]."))
+  }
+  TRUE
+}
+
+
+# V000: Country code/phase 
+check_exists(ir_raw, "v000")
+check_label_contains(ir_raw, "v000", "country")
+# no specific missing codes expected; just existence
+
+# V001: Cluster number
+check_exists(ir_raw, "v001")
+check_label_contains(ir_raw, "v001", "cluster")
+check_range(num_clean(ir_raw$v001, na_codes = c(9999, 999, 99)), lo = 1, hi = 9999, name = "v001")
+
+# V002: Household number
+check_exists(ir_raw, "v002")
+check_label_contains(ir_raw, "v002", "household")
+check_range(num_clean(ir_raw$v002, na_codes = c(9999, 999, 99)), lo = 1, hi = 9999, name = "v002")
+
+# V005: Women's individual sample weight
+check_exists(ir_raw, "v005")
+check_label_contains(ir_raw, "v005", "sample weight")
+check_range(num_clean(ir_raw$v005, na_codes = c(9999999, 999999, 99999)), lo = 1, hi = 9999999, name = "v005")
+
+# V023: Sample stratum number 
+check_exists(ir_raw, "v023")
+check_label_contains(ir_raw, "v023", "stratum")
+
+# V012: Respondent's current age
+check_exists(ir_raw, "v012")
+check_label_contains(ir_raw, "v012", "age")
+check_missing_codes(ir_raw$v012, missing_codes_expected = c(99))
+check_range(num_clean(ir_raw$v012), lo = 10, hi = 60, name = "v012")
+
+# V025: Type of place of residence
+check_exists(ir_raw, "v025")
+check_label_contains(ir_raw, "v025", "place of residence")
+
+# V104: Years lived in current place of residence
+check_exists(ir_raw, "v104")
+check_label_contains(ir_raw, "v104", "years lived")
+check_missing_codes(ir_raw$v104, missing_codes_expected = c(99))
+check_range(num_clean(ir_raw$v104), lo = 0, hi = 97, name = "v104")
+
+# V107: Highest year of education
+check_exists(ir_raw, "v107")
+check_label_contains(ir_raw, "v107", "education")
+check_missing_codes(ir_raw$v107, missing_codes_expected = c(99))
+check_range(num_clean(ir_raw$v107), lo = 0, hi = 30, name = "v107")
+
+# V501: Current marital status
+check_exists(ir_raw, "v501")
+check_label_contains(ir_raw, "v501", "marital")
+
+# V504: Husband/partner lives with her
+check_exists(ir_raw, "v504")
+check_label_contains(ir_raw, "v504", "husband")
+
+# V714: Currently working
+check_exists(ir_raw, "v714")
+check_label_contains(ir_raw, "v714", "currently working")
+
+# V717: Occupation
+check_exists(ir_raw, "v717")
+check_label_contains(ir_raw, "v717", "occupation")
+
+# V720: Paid in cash
+check_exists(ir_raw, "v720")
+check_label_contains(ir_raw, "v720", "cash")
+
+# Maternal mortality module (wide columns): mm1_#, mm2_#, mm6_#, mm7_#
+mm_cols <- names(ir_raw)[str_detect(names(ir_raw), "^(mm1|mm2|mm6|mm7)_[0-9]+$")]
+if (length(mm_cols) == 0) stop("No maternal mortality module columns detected (expected mm1_#, mm2_#, mm6_#, mm7_#).")
+
+mm1_cols <- names(ir_raw)[str_detect(names(ir_raw), "^mm1_[0-9]+$")]
+mm2_cols <- names(ir_raw)[str_detect(names(ir_raw), "^mm2_[0-9]+$")]
+mm6_cols <- names(ir_raw)[str_detect(names(ir_raw), "^mm6_[0-9]+$")]
+mm7_cols <- names(ir_raw)[str_detect(names(ir_raw), "^mm7_[0-9]+$")]
+
+if (length(mm1_cols) == 0) stop("No mm1_# columns found (sex of sibling).")
+if (length(mm2_cols) == 0) stop("No mm2_# columns found (sibling survival status).")
+if (length(mm6_cols) == 0) stop("No mm6_# columns found (years ago sibling died).")
+if (length(mm7_cols) == 0) stop("No mm7_# columns found (age at death).")
+
+check_missing_codes(ir_raw[[mm1_cols[1]]], missing_codes_expected = c(9))
+check_missing_codes(ir_raw[[mm2_cols[1]]], missing_codes_expected = c(9))
+check_missing_codes(ir_raw[[mm6_cols[1]]], missing_codes_expected = c(99))
+check_missing_codes(ir_raw[[mm7_cols[1]]], missing_codes_expected = c(99))
+
+message("----- IR CODEBOOK CHECKS END -----")
+
+# ----------------------------
+# Wealth index (WI) and household covariates (PR)
+# ----------------------------
+wi_hh <- wi_raw %>%
+  transmute(
+    hhid = as.character(whhid),
+    wlthindf = num_clean(wlthindf),
+    wlthind5 = num_clean(wlthind5)
+  )
+
+pr_hh_head <- pr_raw %>%
+  transmute(
+    cluster = hv001,
+    household = hv002,
+    hhid = as.character(hhid),
+    hh_head_sex = fac_clean(hv219, levels = "default")
+  ) %>%
+  mutate(
+    hh_head_sex_chr = std_chr(hh_head_sex),
+    female_headed_hh = case_when(
+      str_detect(hh_head_sex_chr, "^female") ~ 1,
+      str_detect(hh_head_sex_chr, "^male") ~ 0,
+      TRUE ~ NA_real_
+    )
+  ) %>%
+  left_join(wi_hh, by = "hhid") %>%
+  select(cluster, household, female_headed_hh, wlthindf, wlthind5) %>%
+  distinct()
+
+pr_roster_hh <- pr_raw %>%
+  transmute(
+    cluster = hv001,
+    household = hv002,
+    usual_resident = num_clean(hv102),
+    sex = num_clean(hv104),
+    age = num_clean(hv105)
+  ) %>%
+  filter(usual_resident == 1) %>%
+  mutate(
+    male = as.double(sex == 1),
+    female = as.double(sex == 2),
+    male_18plus = as.double(male == 1 & !is.na(age) & age >= 18),
+    female_18plus = as.double(female == 1 & !is.na(age) & age >= 18),
+    child_u5 = as.double(!is.na(age) & age < 5),
+    child_5_14 = as.double(!is.na(age) & age >= 5 & age <= 14),
+    elderly_60plus = as.double(!is.na(age) & age >= 60)
+  ) %>%
+  group_by(cluster, household) %>%
+  summarise(
+    hh_size_ur = n(),
+    n_male_18plus_ur = sum(male_18plus, na.rm = TRUE),
+    n_female_18plus_ur = sum(female_18plus, na.rm = TRUE),
+    n_children_u5_ur = sum(child_u5, na.rm = TRUE),
+    n_children_5_14_ur = sum(child_5_14, na.rm = TRUE),
+    n_elderly_60plus_ur = sum(elderly_60plus, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    no_adult_men_18plus_ur = as.double(n_male_18plus_ur == 0)
+  )
+
+hh_covars <- pr_hh_head %>%
+  left_join(pr_roster_hh, by = c("cluster", "household"))
+
+# ----------------------------
+#  Build sibling long file from maternal mortality module (IR)
+#    and construct leave-one-out mortality exposure by cluster
+# ----------------------------
+
+mm_cols <- names(ir_raw)[str_detect(names(ir_raw), "^(mm1|mm2|mm6|mm7)_[0-9]+$")]
+if (length(mm_cols) == 0) stop("No maternal mortality module columns detected (expected mm1_#, mm2_#, mm6_#, mm7_#).")
+
+mm_df <- ir_raw %>%
+  select(all_of(mm_cols)) %>%
+  mutate(across(everything(), ~ haven::zap_labels(haven::zap_missing(.x)))) %>%
+  mutate(across(everything(), ~ suppressWarnings(as.numeric(.x))))
+
+sib_long <- ir_raw %>%
+  transmute(
+    caseid = paste0(as.character(caseid), "_", as.character(v000)),
+    cluster = num_clean(v001),
+    household = num_clean(v002),
+    weight = num_clean(v005) / 1e6,
+    sample_domain = fac_clean(v023, levels = "default"),
+    !!!rlang::set_names(mm_df, mm_cols)
+  ) %>%
+  mutate(
+    sample_domain_chr = std_chr(sample_domain),
+    conflict_zone = case_when(
+      sample_domain_chr == "northwest" ~ "Northwest",
+      sample_domain_chr == "northeast" ~ "Northeast",
+      TRUE ~ "Central+South"
+    ) %>% factor(levels = c("Central+South", "Northwest", "Northeast"))
+  ) %>%
+  pivot_longer(
+    cols = all_of(mm_cols),
+    names_to = c("mm", "sib_idx"),
+    names_pattern = "^(mm[0-9]+)_(\\d+)$",
+    values_to = "val_num"
+  ) %>%
+  mutate(
+    sib_idx = as.integer(sib_idx),
+    val_num = num_clean(val_num)
+  ) %>%
+  select(caseid, cluster, household, weight, conflict_zone, mm, sib_idx, val_num) %>%
+  pivot_wider(names_from = mm, values_from = val_num) %>%
+  transmute(
+    caseid, cluster, household, weight, conflict_zone, sib_idx,
+    sib_sex_code = mm1,
+    sib_surv_code = mm2,
+    sib_yrs_ago_died = mm6,
+    sib_age_death = mm7
+  ) %>%
+  mutate(
+    sib_sex = case_when(
+      sib_sex_code == 1 ~ "Male",
+      sib_sex_code == 2 ~ "Female",
+      TRUE ~ NA_character_
+    ) %>% factor(levels = c("Male", "Female")),
+    sib_dead = case_when(
+      sib_surv_code == 0 ~ 1,
+      sib_surv_code == 1 ~ 0,
+      sib_surv_code %in% c(8, 9) ~ NA_real_,
+      TRUE ~ NA_real_
+    ),
+    sib_yrs_ago_died = case_when(
+      is.na(sib_yrs_ago_died) ~ NA_real_,
+      sib_yrs_ago_died >= 98 ~ NA_real_,
+      TRUE ~ sib_yrs_ago_died
+    ),
+    sib_age_death = case_when(
+      is.na(sib_age_death) ~ NA_real_,
+      sib_age_death >= 98 ~ NA_real_,
+      TRUE ~ sib_age_death
+    ),
+    died_last_5y = case_when(
+      sib_dead == 1 & !is.na(sib_yrs_ago_died) ~ as.double(sib_yrs_ago_died <= 5),
+      sib_dead == 0 ~ 0,
+      TRUE ~ NA_real_
+    )
+  )
+
+# Respondent-level sibling counts (EVER dead)
+sib_by_resp <- sib_long %>%
+  group_by(caseid, cluster, weight) %>%
+  summarise(
+    sib_total = sum(!is.na(sib_dead)),
+    sib_dead_total = sum(sib_dead, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Respondent-level sibling counts (DEAD in last 5y)
+# Denominator stays sib_total; numerator counts only those confirmed to have died in last 5y.
+sib5_by_resp <- sib_long %>%
+  group_by(caseid, cluster, weight) %>%
+  summarise(
+    sib_total = sum(!is.na(sib_dead)),
+    sib_dead_5y = sum(died_last_5y, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Cluster totals (EVER dead)
+cluster_mort <- sib_by_resp %>%
+  group_by(cluster) %>%
+  summarise(
+    deaths_cl = sum(weight * sib_dead_total, na.rm = TRUE),
+    total_cl  = sum(weight * sib_total, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Cluster totals (DEAD in last 5y)
+cluster_mort5 <- sib5_by_resp %>%
+  group_by(cluster) %>%
+  summarise(
+    deaths5_cl = sum(weight * sib_dead_5y, na.rm = TRUE),
+    total_cl   = sum(weight * sib_total, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+# Leave-one-out mortality exposure per respondent (EVER)
+loo_mort <- sib_by_resp %>%
+  left_join(cluster_mort, by = "cluster") %>%
+  mutate(
+    denom = total_cl - weight * sib_total,
+    mortality_loo = case_when(
+      is.na(denom) ~ NA_real_,
+      denom <= 0 ~ NA_real_,
+      TRUE ~ (deaths_cl - weight * sib_dead_total) / denom
+    )
+  ) %>%
+  select(caseid, mortality_loo)
+
+# Leave-one-out mortality exposure per respondent (LAST 5 YEARS)
+loo_mort5 <- sib5_by_resp %>%
+  left_join(cluster_mort5, by = "cluster") %>%
+  mutate(
+    denom = total_cl - weight * sib_total,
+    mortality_loo_5y = case_when(
+      is.na(denom) ~ NA_real_,
+      denom <= 0 ~ NA_real_,
+      TRUE ~ (deaths5_cl - weight * sib_dead_5y) / denom
+    )
+  ) %>%
+  select(caseid, mortality_loo_5y)
+
+
+# ----------------------------
+# 4) Woman-level IR build + merges
+# ----------------------------
+occ_group_simple <- function(x) {
+  x2 <- std_chr(x)
+  case_when(
+    str_detect(x2, "prof|tech|manag") ~ "Professional/technical",
+    str_detect(x2, "clerical") ~ "Clerical",
+    str_detect(x2, "sales") ~ "Sales/trade",
+    str_detect(x2, "^services") ~ "Services",
+    str_detect(x2, "skilled manual") ~ "Skilled manual",
+    str_detect(x2, "unskilled manual") ~ "Unskilled manual",
+    str_detect(x2, "household|domestic") ~ "Domestic/household",
+    str_detect(x2, "^agric") ~ "Agriculture",
+    str_detect(x2, "not working") ~ "Not working",
+    TRUE ~ "Other"
+  )
+}
+
+ir <- ir_raw %>%
+  transmute(
+    caseid = paste0(as.character(caseid), "_", as.character(v000)),
+    cluster = v001,
+    household = v002,
+    weight = num_clean(v005) / 1e6,
+
+    sample_domain = fac_clean(v023, levels = "default"),
+    age = num_clean(v012),
+    residence_type = fac_clean(v025, levels = "default"),
+    education_years = num_clean(v107),
+
+    years_in_current_place_raw = num_clean(v104),
+
+    currently_working = fac_clean(v714, levels = "default"),
+    occupation_label = fac_clean(v717, levels = "default"),
+    earns_cash = fac_clean(v720, levels = "default"),
+
+    marital_status = fac_clean(v501, levels = "default"),
+    husband_lives_in_house = fac_clean(v504, levels = "default")
+  ) %>%
+  mutate(
+    sample_domain_chr = std_chr(sample_domain),
+    conflict_zone = case_when(
+      sample_domain_chr == "northwest" ~ "Northwest",
+      sample_domain_chr == "northeast" ~ "Northeast",
+      TRUE ~ "Central+South"
+    ) %>% factor(levels = c("Central+South", "Northwest", "Northeast")),
+
+    age_sq = age^2,
+
+    residence_chr = std_chr(residence_type),
+    urban = case_when(
+      str_detect(residence_chr, "urban") ~ 1,
+      str_detect(residence_chr, "rural") ~ 0,
+      TRUE ~ NA_real_
+    ),
+
+    years_in_current_place = case_when(
+      is.na(years_in_current_place_raw) ~ NA_real_,
+      years_in_current_place_raw >= 95 ~ NA_real_,
+      TRUE ~ years_in_current_place_raw
+    ),
+    always_lived_here = case_when(
+      is.na(years_in_current_place_raw) ~ NA_real_,
+      years_in_current_place_raw >= 95 ~ 1,
+      TRUE ~ 0
+    ),
+    moved_recently_5y = case_when(
+      always_lived_here == 1 ~ 0,
+      always_lived_here == 0 & !is.na(years_in_current_place) ~ as.double(years_in_current_place <= 5),
+      TRUE ~ NA_real_
+    ),
+
+    currently_working_chr = std_chr(currently_working),
+    currently_working_bin = case_when(
+      str_detect(currently_working_chr, "^yes") ~ 1,
+      str_detect(currently_working_chr, "^no") ~ 0,
+      TRUE ~ NA_real_
+    ),
+
+    earns_cash_chr = std_chr(earns_cash),
+    earns_cash_bin = case_when(
+      str_detect(earns_cash_chr, "^yes") ~ 1,
+      str_detect(earns_cash_chr, "^no") ~ 0,
+      TRUE ~ NA_real_
+    ),
+
+    earns_cash_uncond = case_when(
+      currently_working_bin == 1 ~ earns_cash_bin,
+      currently_working_bin == 0 ~ 0,
+      TRUE ~ NA_real_
+    ),
+
+    marital_chr = std_chr(marital_status),
+    widowed = case_when(
+      str_detect(marital_chr, "^widow") ~ 1,
+      str_detect(marital_chr, "married|living together|divorc|not living together|never") ~ 0,
+      TRUE ~ NA_real_
+    ),
+
+    currently_partnered = case_when(
+      str_detect(marital_chr, "^married") ~ 1,
+      str_detect(marital_chr, "living together") ~ 1,
+      str_detect(marital_chr, "never|widow|divorc|not living together") ~ 0,
+      TRUE ~ NA_real_
+    ),
+
+    husband_lives_chr = std_chr(husband_lives_in_house),
+    husband_away = case_when(
+      currently_partnered == 1 & str_detect(husband_lives_chr, "staying elsewhere") ~ 1,
+      currently_partnered == 1 & str_detect(husband_lives_chr, "living with her") ~ 0,
+      TRUE ~ NA_real_
+    ),
+
+    marital_group = case_when(
+      currently_partnered == 1 & husband_away == 0 ~ "Partner present",
+      currently_partnered == 1 & husband_away == 1 ~ "Partner away",
+      widowed == 1 ~ "Widowed",
+      currently_partnered == 0 & widowed == 0 ~ "Not partnered",
+      TRUE ~ NA_character_
+    ) %>% factor(levels = c("Partner present", "Partner away", "Widowed", "Not partnered")),
+
+    occ_group = factor(
+      occ_group_simple(occupation_label),
+      levels = c(
+        "Professional/technical","Clerical","Sales/trade","Services",
+        "Skilled manual","Unskilled manual","Domestic/household","Agriculture",
+        "Other","Not working"
+      )
+    ),
+
+    prof_cler_worker = case_when(
+      currently_working_bin == 1 ~ as.double(occ_group %in% c("Professional/technical","Clerical")),
+      TRUE ~ NA_real_
+    ),
+
+    edu_bin = case_when(
+      is.na(education_years) ~ NA_character_,
+      education_years >= 7 ~ "7+ years",
+      education_years < 7 ~ "<7 years",
+      TRUE ~ NA_character_
+    ) %>% factor(levels = c("<7 years", "7+ years"))
+  ) %>%
+  left_join(hh_covars, by = c("cluster", "household")) %>%
+  left_join(loo_mort, by = "caseid") %>%
+  left_join(loo_mort5, by = "caseid")
+
+df_ir <- ir %>%
+  filter(!is.na(weight), weight > 0, !is.na(conflict_zone)) %>%
+  mutate(
+    mortality_loo_z = wz(mortality_loo, weight),
+    mortality_loo_5y_z = wz(mortality_loo_5y, weight),
+    wlthindf_z = wz(wlthindf, weight)
+  )
+
+
+```
+
+
+```{r}
+
+
+# ----------------------------
+# PR sex ratio by age group x zone
+# ----------------------------
+df_pr <- pr_raw %>%
+  transmute(
+    weight = num_clean(hv005) / 1e6,
+    age = num_clean(hv105),
+    sex = fac_clean(hv104, levels = "default"),
+    region_hh = fac_clean(hv023, levels = "default")
+  ) %>%
+  mutate(
+    region_chr = std_chr(region_hh),
+    conflict_zone = case_when(
+      region_chr == "northwest" ~ "Northwest",
+      region_chr == "northeast" ~ "Northeast",
+      TRUE ~ "Central+South"
+    ) %>% factor(levels = c("Central+South", "Northwest", "Northeast"))
+  )
+
+sex_ratio <- df_pr %>%
+  mutate(
+    age_group = cut(
+      age,
+      breaks = seq(0, 80, by = 5),
+      right = FALSE,
+      include.lowest = TRUE,
+      labels = paste0(seq(0, 75, by = 5), "-", seq(4, 79, by = 5))
+    ),
+    age_group = factor(age_group, levels = paste0(seq(0, 75, by = 5), "-", seq(4, 79, by = 5))),
+    sex_std = std_chr(sex),
+    is_male = as.double(str_detect(sex_std, "^male")),
+    is_female = as.double(str_detect(sex_std, "^female"))
+  ) %>%
+  filter(!is.na(age_group), !is.na(conflict_zone), !is.na(weight), weight > 0) %>%
+  group_by(conflict_zone, age_group) %>%
+  summarise(
+    male = sum(weight * is_male, na.rm = TRUE),
+    female = sum(weight * is_female, na.rm = TRUE),
+    ratio_mf = male / female,
+    .groups = "drop"
+  ) %>%
+  group_by(conflict_zone) %>%
+  arrange(age_group, .by_group = TRUE) %>%
+  mutate(
+    ratio_mf_smooth = zoo::rollmean(ratio_mf, k = 4, fill = NA, align = "center")
+  ) %>%
+  ungroup()
+
+print(sex_ratio)
+
+p_sexratio <- ggplot(sex_ratio, aes(x = age_group, group = conflict_zone, color = conflict_zone)) +
+  geom_line(aes(y = ratio_mf_smooth), linewidth = 1.1) +
+  scale_y_continuous(limits = c(0.5, 1.5)) +
+  labs(
+    x = "Age group",
+    y = "Male / Female",
+    color = "Conflict zone",
+    title = "Sex ratio by age group (1992 PR)"
+  ) +
+  theme_minimal()
+
+print(p_sexratio)
+ggsave(file.path(fig_dir, "fig1_sex_ratio_by_age_group_1992_smoothed.png"), p_sexratio, width = 9.5, height = 6, dpi = 300)
+
+# ----------------------------
+# Work/cash decomposition by zone
+# ----------------------------
+fig2_dat <- df_ir %>%
+  group_by(conflict_zone) %>%
+  summarise(
+    working = wmean(currently_working_bin, weight),
+    cash_cond_work = wmean(if_else(currently_working_bin == 1, earns_cash_bin, NA_real_), weight),
+    cash_uncond = wmean(earns_cash_uncond, weight),
+    .groups = "drop"
+  ) %>%
+  pivot_longer(-conflict_zone, names_to = "metric", values_to = "value") %>%
+  mutate(
+    metric = recode(metric,
+      working = "P(working)",
+      cash_cond_work = "P(cash | working)",
+      cash_uncond = "P(cash)"
+    ),
+    metric = factor(metric, levels = c("P(working)", "P(cash | working)", "P(cash)"))
+  )
+
+p_workcash <- ggplot(fig2_dat, aes(x = conflict_zone, y = value, fill = metric)) +
+  geom_col(position = position_dodge(width = 0.85), width = 0.75) +
+  scale_y_continuous(labels = percent_format(accuracy = 1), limits = c(0, 1)) +
+  labs(x = NULL, y = NULL, fill = NULL, title = "Work and cash outcomes by region (IR 1992)") +
+  theme_minimal()
+
+print(p_workcash)
+ggsave(file.path(fig_dir, "fig2_work_cash_decomposition_by_zone_1992.png"), p_workcash, width = 9.5, height = 4.8, dpi = 300)
+
+# ----------------------------
+# Professional/clerical among workers by zone x education
+# ----------------------------
+fig3_dat <- df_ir %>%
+  filter(currently_working_bin == 1, !is.na(edu_bin)) %>%
+  group_by(conflict_zone, edu_bin) %>%
+  summarise(
+    p_profcler = wmean(prof_cler_worker, weight),
+    .groups = "drop"
+  )
+
+p_profcler <- ggplot(fig3_dat, aes(x = conflict_zone, y = p_profcler)) +
+  geom_col(width = 0.75) +
+  facet_wrap(~ edu_bin, nrow = 1) +
+  scale_y_continuous(labels = percent_format(accuracy = 1), limits = c(0, 1)) +
+  labs(x = NULL, y = "P(prof/cler | working)", title = "Professional/clerical work among workers by region and education (IR 1992)") +
+  theme_minimal()
+
+print(p_profcler)
+ggsave(file.path(fig_dir, "fig3_profcler_by_zone_x_edu_1992.png"), p_profcler, width = 11, height = 4.6, dpi = 300)
+
+# ----------------------------
+# Means table by zone 
+# ----------------------------
+means_by_area <- df_ir %>%
+  group_by(conflict_zone) %>%
+  summarise(
+    mortality_loo = wmean(mortality_loo, weight),
+    widowed = wmean(widowed, weight),
+    husband_away = wmean(husband_away, weight),
+    wealth_index = wmean(wlthindf_z, weight),
+    years_ed = wmean(education_years, weight),
+    n = sum(weight),
+    .groups = "drop"
+  )
+
+last_line <- df_ir %>%
+  summarise(
+    conflict_zone = "All",
+    mortality_loo = wmean(mortality_loo, weight),
+    widowed = wmean(widowed, weight),
+    husband_away = wmean(husband_away, weight),
+    wealth_index = wmean(wlthindf_z, weight),
+    years_ed = wmean(education_years, weight),
+    n = sum(weight),
+    .groups = "drop"
+  )
+
+means_by_area_out <- bind_rows(means_by_area, last_line)
+
+print(means_by_area_out)
+write.csv(means_by_area_out, file.path(tab_dir, "means_by_area_1992.csv"), row.names = FALSE)
+
+# ----------------------------
+# Regressions
+# ----------------------------
+
+# A1: Wealth on mortality + disruption proxies, zone FE
+
+mA1_wealth <- feols(
+  wlthindf_z ~ mortality_loo_5y_z  + no_adult_men_18plus_ur + 
+    age + age_sq +  urban + hh_size_ur + n_children_u5_ur + n_children_5_14_ur,
+  data = df_ir,
+  weights = ~weight,
+  cluster = ~cluster
+)
+print(summary(mA1_wealth))
+feols(mortality_loo_5y ~ conflict_zone,
+      data = df_ir, 
+      weights = ~weight, 
+      cluster = ~ cluster)
+
+
+df_ir %>% 
+  group_by(cluster) %>% 
+  slice_head(n=1) %>% 
+  ungroup() %>% 
+  select(cluster, conflict_zone, mortality_loo_5y) %>%  
+  ggplot(aes( x = mortality_loo_5y)) + 
+  geom_histogram() + 
+  facet_wrap(~conflict_zone)
+
+# A2: Work on mortality + disruption proxies, zone FE
+mA2_work <- feols(
+  currently_working_bin ~ mortality_loo_5y + no_adult_men_18plus_ur +
+    age + age_sq  + urban + hh_size_ur + n_children_u5_ur + n_children_5_14_ur |
+    conflict_zone,
+  data = df_ir,
+  weights = ~weight,
+  cluster = ~cluster
+)
+print(summary(mA2_work))
+
+# A3: Cash (unconditional) on mortality + disruption proxies, zone FE
+mA3_cash <- feols(
+  earns_cash_uncond ~ mortality_loo_5y + no_adult_men_18plus_ur + i(marital_group, ref = "Partner present") +
+    age + age_sq +  urban + hh_size_ur + n_children_u5_ur + n_children_5_14_ur,
+  data = df_ir,
+  weights = ~weight,
+  cluster = ~cluster
+)
+print(summary(mA3_cash))
+
+length(unique(df_ir$cluster))
+
+# B1: Professional/clerical among workers (pooled)
+df_workers <- df_ir %>%
+  filter(currently_working_bin == 1, !is.na(prof_cler_worker), !is.na(edu_bin))
+
+mB1_profcler <- feols(
+  prof_cler_worker ~ edu_bin * conflict_zone + mortality_loo_5y + no_adult_men_18plus_ur + i(marital_group, ref = "Partner present") +
+    age + age_sq +  urban + hh_size_ur + n_children_u5_ur + n_children_5_14_ur,
+  data = df_workers,
+  weights = ~weight,
+  cluster = ~cluster
+)
+print(summary(mB1_profcler))
+
+# Appendix-style: split by movers vs stayers
+df_workers_stayers <- df_workers %>% filter(always_lived_here == 1)
+df_workers_movers  <- df_workers %>% filter(always_lived_here == 0)
+
+mB1_profcler_stayers <- feols(
+  prof_cler_worker ~ edu_bin * conflict_zone + mortality_loo_z + no_adult_men_18plus_ur + i(marital_group, ref = "Partner present") +
+    age + age_sq + education_years + urban + hh_size_ur + n_children_u5_ur + n_children_5_14_ur,
+  data = df_workers_stayers,
+  weights = ~weight,
+  cluster = ~cluster
+)
+print(summary(mB1_profcler_stayers))
+
+mB1_profcler_movers <- feols(
+  prof_cler_worker ~ edu_bin * conflict_zone + mortality_loo_z + no_adult_men_18plus_ur + i(marital_group, ref = "Partner present") +
+    age + age_sq + education_years + urban + hh_size_ur + n_children_u5_ur + n_children_5_14_ur,
+  data = df_workers_movers,
+  weights = ~weight,
+  cluster = ~cluster
+)
+print(summary(mB1_profcler_movers))
+
+# Home-front test: among partnered workers, is partner-away linked to low-skill work in Central+South?
+df_partner_workers <- df_ir %>%
+  filter(currently_working_bin == 1, currently_partnered == 1, !is.na(husband_away)) %>%
+  mutate(
+    low_skill_worker = as.double(occ_group %in% c("Agriculture", "Domestic/household", "Unskilled manual"))
+  )
+
+m_homefront_low_skill <- feols(
+  low_skill_worker ~ i(conflict_zone, husband_away, ref = "Northwest") +
+    mortality_loo_z + age + age_sq + education_years + urban + hh_size_ur + n_children_u5_ur + n_children_5_14_ur,
+  data = df_partner_workers,
+  weights = ~weight,
+  cluster = ~cluster
+)
+print(summary(m_homefront_low_skill))
+
+
+sib_summ <- sib_long %>%
+  filter(!is.na(sib_sex), !is.na(conflict_zone), !is.na(weight), weight > 0) %>%
+  group_by(conflict_zone, sib_sex) %>%
+  summarise(
+    n_sibs = n(),
+    share_dead = wmean(sib_dead, weight),
+    share_dead_last5 = wmean(died_last_5y, weight),
+    mean_age_death = wmean(sib_age_death, weight),
+    .groups = "drop"
+  )
+print(sib_summ)
+
+
+models_list <- list(
+  "A1 Wealth" = mA1_wealth,
+  "A2 Work" = mA2_work,
+  "A3 Cash" = mA3_cash,
+  "B1 Prof/cler (all)" = mB1_profcler,
+  "B1 Prof/cler (stayers)" = mB1_profcler_stayers,
+  "B1 Prof/cler (movers)" = mB1_profcler_movers,
+  "Home-front low-skill" = m_homefront_low_skill
+)
+
+var_dict <- c(
+  "mortality_loo_z" = "Mortality exposure (z)",
+  "no_adult_men_18plus_ur" = "No adult men (18+) in HH",
+  "education_years" = "Education (years)",
+  "urban" = "Urban",
+  "age" = "Age",
+  "age_sq" = "Age^2",
+  "hh_size_ur" = "HH size",
+  "n_children_u5_ur" = "Children <5",
+  "n_children_5_14_ur" = "Children 5–14",
+  "marital_group::Partner away" = "Partner away",
+  "marital_group::Widowed" = "Widowed",
+  "marital_group::Not partnered" = "Not partnered",
+  "edu_bin7+ years" = "High education (7+ yrs)",
+  "conflict_zoneNorthwest" = "Northwest",
+  "conflict_zoneNortheast" = "Northeast",
+  "edu_bin7+ years:conflict_zoneNorthwest" = "High edu × Northwest",
+  "edu_bin7+ years:conflict_zoneNortheast" = "High edu × Northeast"
+)
+
+tab_all <- etable(
+  models_list,
+  dict = var_dict,
+  se = "cluster",
+  cluster = ~cluster,
+  digits = 3,
+  drop = "Intercept"
+)
+
+print(tab_all)
+
+
+
+
+
+```
+

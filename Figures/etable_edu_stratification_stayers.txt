@@ -1,0 +1,22 @@
+                                                Prof/Cler|Work (.. Prof/Cler|Work (...1
+Dependent Var.:                                    profcler_worker      profcler_worker
+                                                                                       
+Constant                                          -0.1149 (0.1598)    -1.248** (0.3884)
+no_adult_men_18plus_ur                             0.0825 (0.1143)      0.0396 (0.0858)
+conflict_zoneNorthwest                             0.0246 (0.0701)     -0.0682 (0.0760)
+conflict_zoneNortheast                            -0.0098 (0.0675)      0.0464 (0.0826)
+age                                               0.0246* (0.0106)      0.0244 (0.0281)
+age_sq                                           -0.0004* (0.0002)     -0.0002 (0.0005)
+edu_years                                       -0.0399** (0.0124)   0.1528*** (0.0104)
+urban                                             0.1157. (0.0606)   -0.2414** (0.0717)
+hh_size_ur                                         0.0049 (0.0040)     -0.0017 (0.0059)
+n_children_u5_ur                                  -0.0187 (0.0157)     -0.0024 (0.0186)
+no_adult_men_18plus_ur x conflict_zoneNorthwest   -0.1114 (0.1242)     -0.1015 (0.1282)
+no_adult_men_18plus_ur x conflict_zoneNortheast   -0.0611 (0.1836)     -0.0137 (0.1635)
+________________________________________        __________________   __________________
+S.E.: Clustered                                        by: cluster          by: cluster
+Observations                                                   365                  279
+R2                                                         0.08076              0.43635
+Adj. R2                                                    0.05212              0.41313
+---
+Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1

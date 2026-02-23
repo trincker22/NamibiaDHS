@@ -1,0 +1,632 @@
+---
+title: "Afrobarometer Harmonization"
+output: html_document
+date: "2026-02-04"
+---
+
+```{r setup, include=FALSE}
+library(here)
+library(haven)
+library(dplyr)
+library(purrr)
+library(stringr)
+library(readr)
+library(tidyr)
+library(ggplot2)
+
+base_dir <- here("Data", "NAM_AB")
+ab_paths <- list.files(base_dir, pattern = "\\.(sav|SAV)$", full.names = TRUE)
+
+wave_year_map <- tibble::tribble(
+  ~wave, ~year,
+  1, 1999,
+  1.5, 2002,
+  2, 2003,
+  3, 2006,
+  4, 2008,
+  5, 2012,
+  6, 2014,
+  7, 2017,
+  8, 2019,
+  9, 2023,
+  10, 2024
+)
+```
+
+## Map and metadata
+
+```{r map, echo=FALSE}
+read_map <- function() {
+  read_csv(here("Data", "NAM_AB", "AB_map.csv"), show_col_types = FALSE)
+}
+
+ab_map <- read_map()
+question_keys <- setdiff(names(ab_map), "wave")
+
+extract_wave <- function(path) {
+  file <- basename(path)
+  if (str_detect(file, "r1\\.5")) return(1.5)
+  str_extract(file, "(?<=nam_r)\\d+") %>% as.numeric()
+}
+
+wave_files <- tibble(path = ab_paths) %>%
+  mutate(wave = map_dbl(path, extract_wave)) %>%
+  filter(!is.na(wave))
+
+wave_lookup <- wave_files %>%
+  distinct(wave, .keep_all = TRUE) %>%
+  arrange(wave) %>%
+  transmute(wave, path)
+
+metadata_out <- ab_map %>%
+  filter(!is.na(wave)) %>%
+  select(wave, all_of(question_keys)) %>%
+  pivot_longer(-wave, names_to = "question_key", values_to = "var_name") %>%
+  filter(!is.na(var_name), str_trim(var_name) != "", !str_detect(var_name, "^NA")) %>%
+  mutate(data_path = wave_lookup$path[match(wave, wave_lookup$wave)]) %>%
+  filter(!is.na(data_path)) %>%
+  group_by(wave) %>%
+  mutate(df = list(read_sav(data_path[1]))) %>%
+  ungroup() %>%
+  rowwise() %>%
+  mutate(
+    question_label = as.character(attr(df[[var_name]], "label")),
+    response_labels = {
+      lab <- attr(df[[var_name]], "labels")
+      if (is.null(lab)) "" else paste0(paste0(names(lab), ": ", lab), collapse = " | ")
+    }
+  ) %>%
+  ungroup() %>%
+  select(wave, question_key, var_name, question_label, response_labels) %>%
+  left_join(wave_year_map, by = "wave")
+
+normalize_text <- function(x) {
+  x %>%
+    str_to_lower() %>%
+    str_replace("^q[0-9a-z_\\.]+\\s*", "") %>%
+    str_replace_all("[^a-z0-9 ]", " ") %>%
+    str_squish()
+}
+
+extract_substantive_response_labels <- function(x) {
+  if (is.na(x) || x == "") return(character(0))
+  labels <- str_split(x, "\\|")[[1]] %>%
+    str_squish() %>%
+    str_replace(":\\s*-?[0-9]+\\s*$", "") %>%
+    str_replace_all("[^a-zA-Z0-9 ']+", " ") %>%
+    str_squish() %>%
+    str_to_lower()
+  labels[!str_detect(labels, "missing|refus|don.?t know|not asked|not applicable|haven.?t heard enough")]
+}
+
+metadata_out <- metadata_out %>%
+  rowwise() %>%
+  mutate(
+    question_text_norm = normalize_text(question_label),
+    substantive_response_labels = paste(extract_substantive_response_labels(response_labels), collapse = " || "),
+    substantive_scale_points = length(extract_substantive_response_labels(response_labels))
+  ) %>%
+  ungroup() %>%
+  group_by(question_key) %>%
+  arrange(wave, .by_group = TRUE) %>%
+  mutate(
+    ref_question_text = first(question_text_norm),
+    ref_response_labels = first(substantive_response_labels),
+    ref_scale_points = first(substantive_scale_points),
+    question_text_changed = question_text_norm != ref_question_text,
+    response_options_changed = substantive_response_labels != ref_response_labels,
+    response_scale_changed = substantive_scale_points != ref_scale_points,
+    any_change_flag = question_text_changed | response_options_changed | response_scale_changed,
+    change_flag_detail = case_when(
+      !any_change_flag ~ "none",
+      response_scale_changed ~ "response_scale_changed",
+      response_options_changed & question_text_changed ~ "question_text_and_response_options_changed",
+      response_options_changed ~ "response_options_changed",
+      question_text_changed ~ "question_text_changed",
+      TRUE ~ "other_change"
+    )
+  ) %>%
+  ungroup()
+```
+
+## Harmonization helpers
+
+```{r recode_helpers}
+clean_label <- function(x) {
+  str_to_lower(str_squish(as.character(x)))
+}
+
+bad_response <- function(lab) {
+  str_detect(lab, "missing|refus|don.?t know|not asked|not applicable|haven.?t heard enough")
+}
+
+recode_trust <- function(lab) {
+  lab <- clean_label(lab)
+  case_when(
+    str_detect(lab, "not at all") ~ 1,
+    str_detect(lab, "a little bit|just a little") ~ 2,
+    str_detect(lab, "somewhat|quite a lot") ~ 3,
+    str_detect(lab, "a lot|very great deal") ~ 4,
+    TRUE ~ NA_real_
+  )
+}
+
+recode_performance <- function(lab) {
+  lab <- clean_label(lab)
+  case_when(
+    bad_response(lab) ~ NA_real_,
+    str_detect(lab, "strongly disapprove") ~ 1,
+    str_detect(lab, "^disapprove") ~ 2,
+    str_detect(lab, "^approve") ~ 3,
+    str_detect(lab, "strongly approve") ~ 4,
+    TRUE ~ NA_real_
+  )
+}
+
+recode_handling <- function(lab) {
+  lab <- clean_label(lab)
+  case_when(
+    bad_response(lab) ~ NA_real_,
+    str_detect(lab, "very badly") ~ 1,
+    str_detect(lab, "fairly badly") ~ 2,
+    str_detect(lab, "fairly well") ~ 3,
+    str_detect(lab, "very well") ~ 4,
+    TRUE ~ NA_real_
+  )
+}
+
+recode_safety <- function(lab) {
+  lab <- clean_label(lab)
+  case_when(
+    bad_response(lab) ~ NA_real_,
+    str_detect(lab, "never") ~ 1,
+    str_detect(lab, "just once|once or twice") ~ 2,
+    str_detect(lab, "several") ~ 3,
+    str_detect(lab, "many") ~ 4,
+    str_detect(lab, "always") ~ 5,
+    TRUE ~ NA_real_
+  )
+}
+
+recode_pol_intimidation <- function(lab) {
+  lab <- clean_label(lab)
+  case_when(
+    bad_response(lab) ~ NA_real_,
+    str_detect(lab, "not at all") ~ 1,
+    str_detect(lab, "a little bit") ~ 2,
+    str_detect(lab, "somewhat") ~ 3,
+    str_detect(lab, "a lot") ~ 4,
+    TRUE ~ NA_real_
+  )
+}
+
+recode_reject <- function(lab) {
+  lab <- clean_label(lab)
+  case_when(
+    bad_response(lab) ~ NA_real_,
+    str_detect(lab, "strongly disapp|strongly disapprove") ~ 1,
+    str_detect(lab, "^disapprove") ~ 2,
+    str_detect(lab, "neither") ~ 3,
+    str_detect(lab, "^approve") ~ 4,
+    str_detect(lab, "strongly approve") ~ 5,
+    TRUE ~ NA_real_
+  )
+}
+
+recode_election <- function(lab) {
+  lab <- clean_label(lab)
+  case_when(
+    bad_response(lab) ~ NA_real_,
+    str_detect(lab, "agree very strongly with (a|1)") ~ 1,
+    str_detect(lab, "agree with (a|1)") ~ 2,
+    str_detect(lab, "agree with neither") ~ 3,
+    str_detect(lab, "agree with (b|2)") ~ 4,
+    str_detect(lab, "agree very strongly with (b|2)") ~ 5,
+    TRUE ~ NA_real_
+  )
+}
+
+recode_by_question <- function(question_key, x) {
+  label <- clean_label(haven::as_factor(x, levels = "labels"))
+  if (question_key %in% c("trust_pres", "trust_na", "trust_ruling_party")) {
+    return(recode_trust(label))
+  }
+  if (question_key %in% c("perf_pres", "perf_mp", "perf_local")) {
+    return(recode_performance(label))
+  }
+  if (question_key %in% c("handling_poor", "handling_crime", "handling_empower_women")) {
+    return(recode_handling(label))
+  }
+  if (question_key %in% c("safety_home", "safety_walk")) {
+    return(recode_safety(label))
+  }
+  if (question_key == "pol_intimidation") {
+    return(recode_pol_intimidation(label))
+  }
+  if (question_key == "reject_one_party") {
+    return(recode_reject(label))
+  }
+  if (question_key == "choose_leaders") {
+    return(recode_election(label))
+  }
+  if (question_key == "men_only_leaders_ok") {
+    return(recode_election(label))
+  }
+  NA_real_
+}
+```
+
+## Covariate helpers
+
+```{r covariates}
+find_var_by_label <- function(df, patterns, name_patterns = NULL, exclude_patterns = NULL) {
+  vars <- names(df)
+  labels <- map_chr(df[vars], function(x) {
+    lab <- attr(x, "label")
+    if (is.null(lab)) "" else as.character(lab)
+  })
+  label_norm <- str_to_lower(str_squish(labels))
+  idx <- which(str_detect(label_norm, patterns))
+  if (!is.null(exclude_patterns) && length(idx) > 0) {
+    idx <- idx[!str_detect(label_norm[idx], exclude_patterns)]
+  }
+  if (length(idx) > 0) return(vars[idx[1]])
+  if (!is.null(name_patterns)) {
+    idx2 <- which(str_detect(str_to_lower(vars), name_patterns))
+    if (!is.null(exclude_patterns) && length(idx2) > 0) {
+      idx2 <- idx2[!str_detect(label_norm[idx2], exclude_patterns)]
+    }
+    if (length(idx2) > 0) return(vars[idx2[1]])
+  }
+  NA_character_
+}
+
+build_covariate_map <- function(df, wave_num) {
+  covariate_manual_map <- tibble::tribble(
+    ~wave, ~age, ~gender, ~urban_rural, ~region, ~district, ~language_home, ~language_interview, ~ethnic_group,
+    1, "Q80", "Q125", "Q153", "Q123", NA_character_, "Q110B", "Q124A", NA_character_,
+    1.5, "Q80", "Q96", "URBRUR", "REGION", NA_character_, "Q83", "Q97", NA_character_,
+    2, "q80", "q96", "urbrur", "region", NA_character_, "q83", "q97", NA_character_,
+    3, "q1", "q101", "urbrur", "region", "district", "q3", "q103", "q79",
+    4, "Q1", "Q101", "URBRUR", "REGION", "DISTRICT", "Q3", "Q103", "Q79",
+    5, "Q1", "Q101", "URBRUR", "REGION", NA_character_, "Q2", "Q103", "Q84",
+    6, "Q1", "Q101", "URBRUR", "REGION", "DISTRICT", "Q2", "Q103", "Q87",
+    7, "Q1", "Q101", "URBRUR", "REGION", NA_character_, "Q2B", "Q103", "Q84",
+    8, "Q1", "Q101", "URBRUR", "REGION", NA_character_, "Q2", "Q103", "Q81",
+    9, "Q1", "Q101", "URBRUR", "REGION", NA_character_, "Q2", "Q103", "Q84A",
+    10, "Q1", "Q101", "URBRUR", "REGION", NA_character_, "Q2", "Q102", "Q83A"
+  )
+
+  mapped <- covariate_manual_map %>% filter(wave == wave_num) %>% slice(1)
+  if (nrow(mapped) == 0) {
+    return(tibble(
+      age = NA_character_, gender = NA_character_, urban_rural = NA_character_, region = NA_character_,
+      district = NA_character_, language_home = NA_character_, language_interview = NA_character_, ethnic_group = NA_character_,
+      education = NA_character_, employment = NA_character_, religion = NA_character_
+    ))
+  }
+
+  mapped <- mapped %>% select(-wave)
+  mapped <- mapped %>% mutate(across(everything(), ~ ifelse(.x %in% names(df), .x, NA_character_)))
+
+  # Keep lightweight fallback discovery only for fields that are absent in a mapped wave.
+  mapped %>%
+    mutate(
+      education = find_var_by_label(df, "education|schooling|highest level|grade", "educ|school"),
+      employment = find_var_by_label(df, "employment status|worked|job", "employ|work"),
+      religion = find_var_by_label(df, "religion", "relig")
+    )
+}
+
+recode_covariate <- function(name, x) {
+  if (is.na(name)) return(NA)
+  if (name == "age") {
+    age_raw <- as.numeric(x)
+    age_clean <- ifelse(age_raw >= 12 & age_raw <= 95, age_raw, NA_real_)
+    return(age_clean)
+  }
+  if (name == "gender") {
+    lab <- clean_label(haven::as_factor(x, levels = "labels"))
+    return(case_when(
+      str_detect(lab, "^male|man") ~ "Male",
+      str_detect(lab, "^female|woman") ~ "Female",
+      as.character(x) %in% c("1", "1.0") ~ "Male",
+      as.character(x) %in% c("2", "2.0") ~ "Female",
+      TRUE ~ NA_character_
+    ))
+  }
+  if (name == "urban_rural") {
+    lab <- clean_label(haven::as_factor(x, levels = "labels"))
+    return(case_when(
+      str_detect(lab, "urban") ~ "Urban",
+      str_detect(lab, "rural") ~ "Rural",
+      TRUE ~ NA_character_
+    ))
+  }
+  if (name %in% c("region", "district", "language_home", "language_interview", "ethnic_group", "education", "employment", "religion")) {
+    return(as.character(haven::as_factor(x, levels = "labels")))
+  }
+  NA
+}
+
+pick_id_var <- function(df) {
+  id_candidates <- c("RESPNO", "RESPID", "ID", "id", "respondent_id")
+  intersect(id_candidates, names(df))[1]
+}
+
+pick_weight_var <- function(df, wave_num) {
+  if (wave_num >= 8) {
+    if ("withinwt_hh" %in% names(df)) return("withinwt_hh")
+    if ("withinwt_ea" %in% names(df)) return("withinwt_ea")
+  }
+  if ("withinwt" %in% names(df)) return("withinwt")
+  if ("withinwt_hh" %in% names(df)) return("withinwt_hh")
+  if ("withinwt_ea" %in% names(df)) return("withinwt_ea")
+  NA_character_
+}
+
+normalize_weight <- function(x) {
+  x <- as.numeric(x)
+  x[!is.finite(x) | x <= 0] <- NA_real_
+  if (all(is.na(x))) return(rep(1, length(x)))
+  m <- mean(x, na.rm = TRUE)
+  if (!is.finite(m) || m <= 0) return(rep(1, length(x)))
+  out <- x / m
+  out[is.na(out)] <- 1
+  out
+}
+```
+
+## Build harmonized file
+
+```{r harmonize}
+harmonized_list <- map(ab_paths, function(path) {
+  wave_num <- extract_wave(path)
+  map_wave <- ab_map %>% filter(wave == wave_num)
+  if (nrow(map_wave) == 0 || sum(!is.na(map_wave[question_keys])) == 0) return(tibble())
+  df <- read_sav(path)
+  rename_spec <- map_wave %>%
+    pivot_longer(cols = all_of(question_keys), names_to = "question_key", values_to = "var_name") %>%
+    filter(!is.na(var_name) & !str_detect(var_name, "^NA")) %>%
+    { set_names(.$var_name, .$question_key) }
+  key_vars <- names(rename_spec)
+  id_var <- pick_id_var(df)
+  weight_var <- pick_weight_var(df, wave_num)
+  weight_norm <- if (is.na(weight_var)) rep(1, nrow(df)) else normalize_weight(df[[weight_var]])
+  weight_source <- if (is.na(weight_var)) "equal_weight_assumed" else weight_var
+  cov_map <- build_covariate_map(df, wave_num)
+  cov_values <- map_dfc(names(cov_map), function(name) {
+    var <- cov_map[[name]]
+    if (is.na(var)) return(rep(NA, nrow(df)))
+    recode_covariate(name, df[[var]])
+  })
+  names(cov_values) <- names(cov_map)
+  keep_vars <- question_keys
+  if (!is.na(id_var)) keep_vars <- c(id_var, keep_vars)
+  keep_vars <- keep_vars[!is.na(keep_vars)]
+  df_renamed <- df %>%
+    rename(!!!rename_spec) %>%
+    select(any_of(keep_vars))
+  if (!is.null(id_var) && id_var %in% names(df_renamed)) {
+    df_renamed <- df_renamed %>% mutate(!!sym(id_var) := as.character(.data[[id_var]]))
+  }
+  std_vars <- key_vars
+  std_keep <- paste0(std_vars, "_std")
+  std_keep <- std_keep[!is.na(std_keep)]
+  keep_std <- c(id_var, std_keep)
+  keep_std <- keep_std[!is.na(keep_std)]
+  df_std <- df_renamed %>%
+    mutate(across(all_of(std_vars), ~ recode_by_question(cur_column(), .x), .names = "{.col}_std")) %>%
+    select(any_of(keep_std))
+  df_std <- df_std %>%
+    mutate(
+      wave = wave_num,
+      year = wave_year_map$year[which(wave_year_map$wave == wave_num)],
+      country = "Namibia",
+      survey_weight = weight_norm,
+      survey_weight_source = weight_source
+    ) %>%
+    bind_cols(cov_values) %>%
+    mutate(
+      age_group = case_when(
+        !is.na(age) & age < 30 ~ "12-29",
+        age >= 30 & age < 45 ~ "30-44",
+        age >= 45 & age < 60 ~ "45-59",
+        age >= 60 ~ "60+",
+        TRUE ~ NA_character_
+      )
+    )
+  df_std
+})
+
+harmonized_all <- bind_rows(harmonized_list) %>%
+  filter(!is.na(year))
+
+saveRDS(harmonized_all, here("Data", "NAM_AB", "ab_harmonized_15questions.rds"))
+
+required_demographics <- c("age", "gender", "urban_rural", "region", "language_home")
+missing_demographics <- setdiff(required_demographics, names(harmonized_all))
+if (length(missing_demographics) > 0) {
+  stop("Missing required demographic columns in harmonized data: ", paste(missing_demographics, collapse = ", "))
+}
+```
+
+## Trends and visualization
+
+```{r analysis}
+std_vars <- harmonized_all %>% select(ends_with("_std")) %>% names()
+
+overall_trends <- harmonized_all %>%
+  select(year, wave, survey_weight, ends_with("_std")) %>%
+  pivot_longer(-c(year, wave, survey_weight), names_to = "variable", values_to = "value") %>%
+  mutate(variable = str_remove(variable, "_std$")) %>%
+  group_by(year, wave, variable) %>%
+  summarise(
+    mean = ifelse(sum(!is.na(value)) > 0, weighted.mean(value, survey_weight, na.rm = TRUE), NA_real_),
+    n = sum(!is.na(value)),
+    .groups = "drop"
+  )
+
+response_demographic_coverage <- harmonized_all %>%
+  select(wave, year, survey_weight, survey_weight_source, ends_with("_std"), age, gender, urban_rural, region, district, language_home, ethnic_group) %>%
+  pivot_longer(ends_with("_std"), names_to = "question_key", values_to = "response_value") %>%
+  mutate(question_key = str_remove(question_key, "_std$")) %>%
+  group_by(wave, year, question_key) %>%
+  summarise(
+    survey_weight_source = dplyr::first(survey_weight_source),
+    weight_non_missing_rate = ifelse(sum(!is.na(response_value)) > 0, sum(!is.na(survey_weight) & !is.na(response_value)) / sum(!is.na(response_value)), NA_real_),
+    n_response_non_missing = sum(!is.na(response_value)),
+    age_non_missing_rate = ifelse(n_response_non_missing > 0, sum(!is.na(age) & !is.na(response_value)) / n_response_non_missing, NA_real_),
+    gender_non_missing_rate = ifelse(n_response_non_missing > 0, sum(!is.na(gender) & !is.na(response_value)) / n_response_non_missing, NA_real_),
+    urban_rural_non_missing_rate = ifelse(n_response_non_missing > 0, sum(!is.na(urban_rural) & !is.na(response_value)) / n_response_non_missing, NA_real_),
+    region_non_missing_rate = ifelse(n_response_non_missing > 0, sum(!is.na(region) & !is.na(response_value)) / n_response_non_missing, NA_real_),
+    district_non_missing_rate = ifelse(n_response_non_missing > 0, sum(!is.na(district) & !is.na(response_value)) / n_response_non_missing, NA_real_),
+    language_home_non_missing_rate = ifelse(n_response_non_missing > 0, sum(!is.na(language_home) & !is.na(response_value)) / n_response_non_missing, NA_real_),
+    ethnic_group_non_missing_rate = ifelse(n_response_non_missing > 0, sum(!is.na(ethnic_group) & !is.na(response_value)) / n_response_non_missing, NA_real_),
+    .groups = "drop"
+  )
+
+metadata_verified <- metadata_out %>%
+  left_join(response_demographic_coverage, by = c("wave", "year", "question_key")) %>%
+  arrange(question_key, wave) %>%
+  select(
+    wave,
+    year,
+    question_key,
+    var_name,
+    question_label,
+    response_labels,
+    substantive_scale_points,
+    question_text_changed,
+    response_options_changed,
+    response_scale_changed,
+    any_change_flag,
+    change_flag_detail,
+    n_response_non_missing,
+    survey_weight_source,
+    weight_non_missing_rate,
+    age_non_missing_rate,
+    gender_non_missing_rate,
+    urban_rural_non_missing_rate,
+    region_non_missing_rate,
+    district_non_missing_rate,
+    language_home_non_missing_rate,
+    ethnic_group_non_missing_rate
+  )
+
+write_csv(metadata_verified, here("Data", "NAM_AB", "question_metadata_verified.csv"))
+
+value_ranges <- tibble(
+  variable = question_keys,
+  ymin = rep(1, length(question_keys)),
+  ymax = c(4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 4, 5, 5, 5, 4)
+)
+
+overall_plot_df <- overall_trends %>% left_join(value_ranges, by = "variable")
+
+p_overall <- ggplot(overall_plot_df, aes(x = year, y = mean)) +
+  geom_line() +
+  geom_point() +
+  geom_blank(aes(y = ymin)) +
+  geom_blank(aes(y = ymax)) +
+  facet_wrap(~ variable, scales = "fixed") +
+  scale_x_continuous(breaks = unique(overall_plot_df$year), expand = c(0, 0)) +
+  labs(
+    title = "Afrobarometer Namibia: Harmonized trends for a curated set of questions",
+    x = "Survey year",
+    y = "Mean (standardized scale)"
+  ) +
+  theme_minimal(base_size = 12)
+
+fig_dir <- here("Figures")
+if (!dir.exists(fig_dir)) dir.create(fig_dir)
+ggsave(here("Figures", "afrobarometer_trends.png"), p_overall, width = 12, height = 8, dpi = 300)
+ggsave(here("Figures", "afrobarometer_trends.pdf"), p_overall, width = 12, height = 8)
+
+group_long <- harmonized_all %>%
+  pivot_longer(ends_with("_std"), names_to = "variable", values_to = "value") %>%
+  mutate(variable = str_remove(variable, "_std$"))
+
+group_gender <- group_long %>%
+  filter(!is.na(gender), variable %in% c("trust_pres", "handling_poor", "safety_home")) %>%
+  group_by(variable, year, gender) %>%
+  summarise(
+    mean = ifelse(sum(!is.na(value)) > 0, weighted.mean(value, survey_weight, na.rm = TRUE), NA_real_),
+    .groups = "drop"
+  )
+
+if (nrow(group_gender) > 0) {
+  p_gender <- ggplot(group_gender, aes(x = year, y = mean, color = gender)) +
+    geom_line() +
+    geom_point() +
+    facet_wrap(~ variable, scales = "free_y") +
+    scale_x_continuous(breaks = unique(group_gender$year), expand = c(0, 0)) +
+    labs(
+      title = "Selected question trends by gender",
+      x = "Survey year",
+      y = "Mean (standardized scale)",
+      color = "Respondent gender"
+    ) +
+    theme_minimal()
+
+  ggsave(here("Figures", "afrobarometer_trends_gender.png"), p_gender, width = 10, height = 6, dpi = 300)
+}
+
+group_urban <- group_long %>%
+  filter(!is.na(urban_rural), variable %in% c("trust_pres", "handling_poor", "safety_walk")) %>%
+  group_by(variable, year, urban_rural) %>%
+  summarise(
+    mean = ifelse(sum(!is.na(value)) > 0, weighted.mean(value, survey_weight, na.rm = TRUE), NA_real_),
+    .groups = "drop"
+  )
+
+if (nrow(group_urban) > 0) {
+  p_urban <- ggplot(group_urban, aes(x = year, y = mean, color = urban_rural)) +
+    geom_line() +
+    geom_point() +
+    facet_wrap(~ variable, scales = "free_y") +
+    scale_x_continuous(breaks = unique(group_urban$year), expand = c(0, 0)) +
+    labs(
+      title = "Selected question trends by urban/rural location",
+      x = "Survey year",
+      y = "Mean (standardized scale)",
+      color = "Urban/rural"
+    ) +
+    theme_minimal()
+
+  ggsave(here("Figures", "afrobarometer_trends_urbanrural.png"), p_urban, width = 10, height = 6, dpi = 300)
+}
+
+group_age <- group_long %>%
+  filter(!is.na(age_group), variable == "trust_pres") %>%
+  group_by(year, age_group) %>%
+  summarise(
+    mean = ifelse(sum(!is.na(value)) > 0, weighted.mean(value, survey_weight, na.rm = TRUE), NA_real_),
+    .groups = "drop"
+  )
+
+if (nrow(group_age) > 0) {
+  p_age <- ggplot(group_age, aes(x = year, y = mean, color = age_group)) +
+    geom_line() +
+    geom_point() +
+    scale_x_continuous(breaks = unique(group_age$year), expand = c(0, 0)) +
+    labs(
+      title = "Trust in the president by age group over time",
+      x = "Survey year",
+      y = "Mean (standardized scale)",
+      color = "Age group"
+    ) +
+    theme_minimal()
+
+  ggsave(here("Figures", "afrobarometer_trends_agegroup.png"), p_age, width = 9, height = 6, dpi = 300)
+}
+
+question_coverage <- overall_trends %>%
+  group_by(variable) %>%
+  summarise(
+    n_waves = n(),
+    first_year = min(year),
+    last_year = max(year),
+    .groups = "drop"
+  )
+```

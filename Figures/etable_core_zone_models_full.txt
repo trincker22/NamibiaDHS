@@ -1,0 +1,47 @@
+                                                     Work (zone)    Cash|Work (zone) Prof/Cler|Work (z..
+Dependent Var.:                            currently_working_bin      earns_cash_bin     profcler_worker
+                                                                                                        
+Constant                                     -0.5597*** (0.0896)    0.2956. (0.1504) -0.7579*** (0.1475)
+conflict_zone = Northwest                       0.0660* (0.0328) -0.2161*** (0.0474)     0.0532 (0.0481)
+conflict_zone = Northeast                       -0.0361 (0.0316)    0.0658. (0.0369)    -0.0242 (0.0438)
+age                                           0.0518*** (0.0057)  0.0377*** (0.0098)  0.0354*** (0.0097)
+age_sq                                      -0.0007*** (9.17e-5) -0.0005*** (0.0001)  -0.0005** (0.0002)
+education_attainment = incompleteprimary         0.0215 (0.0243)    -0.0145 (0.0355)                    
+education_attainment = completeprimary         0.0832** (0.0292)     0.0428 (0.0491)                    
+education_attainment = incompletesecondary      0.0598* (0.0282)     0.0338 (0.0348)                    
+education_attainment = completesecondary      0.3097*** (0.0461)    0.0995* (0.0442)                    
+education_attainment = higher                 0.3066*** (0.0510)    0.1117* (0.0445)                    
+residence_type = rural                        -0.1099** (0.0348)    -0.0255 (0.0507)                    
+wlthindf                                       0.0549** (0.0190)     0.0043 (0.0204)                    
+edu_years                                                                             0.0703*** (0.0058)
+urban                                                                                    0.0523 (0.0501)
+________________________________________   _____________________ ___________________ ___________________
+S.E.: Clustered                                      by: cluster         by: cluster         by: cluster
+Observations                                               5,408               1,672               1,123
+R2                                                       0.17485             0.16478             0.26614
+Adj. R2                                                  0.17317             0.15924             0.26219
+
+                                            Manual|Work (zone) SkilledManual|Work..
+Dependent Var.:                                  manual_worker skilledmanual_worker
+                                                                                   
+Constant                                    0.7430*** (0.2114)   0.7430*** (0.2114)
+conflict_zone = Northwest                    0.2388** (0.0731)    0.2388** (0.0731)
+conflict_zone = Northeast                   0.3084*** (0.0751)   0.3084*** (0.0751)
+age                                          -0.0257* (0.0124)    -0.0257* (0.0124)
+age_sq                                        0.0004. (0.0002)     0.0004. (0.0002)
+education_attainment = incompleteprimary                                           
+education_attainment = completeprimary                                             
+education_attainment = incompletesecondary                                         
+education_attainment = completesecondary                                           
+education_attainment = higher                                                      
+residence_type = rural                                                             
+wlthindf                                                                           
+edu_years                                  -0.0272*** (0.0051)  -0.0272*** (0.0051)
+urban                                         -0.0080 (0.0666)     -0.0080 (0.0666)
+________________________________________   ___________________ ____________________
+S.E.: Clustered                                    by: cluster          by: cluster
+Observations                                             1,123                1,123
+R2                                                     0.18184              0.18184
+Adj. R2                                                0.17744              0.17744
+---
+Signif. codes: 0 '***' 0.001 '**' 0.01 '*' 0.05 '.' 0.1 ' ' 1
